@@ -18,7 +18,7 @@ use kvproto::{
     raft_serverpb::{Done, RaftMessage},
     tikvpb::BatchRaftMessage,
 };
-use raft::eraftpb::Entry;
+use raft::eraftpb::{Entry, MessageType};
 use raftstore::errors::DiscardReason;
 use tikv::server::{
     load_statistics::ThreadLoadPool, raftkv::RaftRouterWrap, resolve, Config, ConnectionBuilder,
@@ -309,6 +309,39 @@ where
     };
     mock_server.start();
     Some(mock_server)
+}
+
+/// A redundant ack ask (`raft::util::is_redundant_ack_ask`) never reaches the
+/// holder, and `send` reports success for it, so raftstore doesn't report the
+/// peer unreachable. An unmarked ask is sent as before.
+#[test]
+fn test_redundant_ack_ask_not_sent() {
+    let msg_count = Arc::new(AtomicUsize::new(0));
+    let batch_msg_count = Arc::new(AtomicUsize::new(0));
+    let service = MockKvForRaft::new(Arc::clone(&msg_count), Arc::clone(&batch_msg_count), true);
+    let (mock_server, port) = create_mock_server(service, 61700, 61800).unwrap();
+    let mut raft_client = get_raft_client_by_port(port);
+
+    let ask = |redundant: bool| {
+        let mut m = RaftMessage::default();
+        m.mut_message().set_msg_type(MessageType::MsgAskAckIndex);
+        m.mut_message().set_reject(redundant);
+        m
+    };
+    assert!(raft::util::is_redundant_ack_ask(ask(true).get_message()));
+    for _ in 0..10 {
+        raft_client.send(ask(true)).unwrap();
+    }
+    raft_client.send(ask(false)).unwrap();
+    raft_client.flush();
+
+    check_msg_count(500, &msg_count, 1);
+    // Leave time for anything else in flight, then check only the unmarked ask
+    // arrived.
+    thread::sleep(time::Duration::from_millis(200));
+    drop(raft_client);
+    drop(mock_server);
+    assert_eq!(msg_count.load(Ordering::SeqCst), 1);
 }
 
 fn check_msg_count(max_delay_ms: u64, count: &AtomicUsize, expected: usize) {

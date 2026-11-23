@@ -1183,6 +1183,14 @@ where
         if let Some(sc) = crate::server::udp_sidechannel::global_udp_sidechannel() {
             sc.process_outgoing_message(&msg);
         }
+        // A redundant ack ask (`raft::util::is_redundant_ack_ask`) has done its
+        // job once mirrored to the switch above (assist): the holder's own
+        // answer could not reach the leader before the response to the append
+        // already in flight to it. Don't send it. Return `Ok`: an error makes
+        // raftstore report the peer unreachable, moving it to Probe.
+        if raft::util::is_redundant_ack_ask(msg.get_message()) {
+            return Ok(());
+        }
         let grpc_raft_conn_num = self.builder.cfg.value().grpc_raft_conn_num as u64;
         let conn_id = if grpc_raft_conn_num == 1 {
             0
