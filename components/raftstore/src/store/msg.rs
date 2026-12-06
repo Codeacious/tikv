@@ -30,7 +30,8 @@ use tracker::{get_tls_tracker_token, TrackerToken};
 
 use super::{
     local_metrics::TimeTracker, region_meta::RegionMeta,
-    snapshot_backup::SnapshotBrWaitApplyRequest, FetchedLogs, RegionSnapshot, SwitchStamp,
+    snapshot_backup::SnapshotBrWaitApplyRequest, FetchedLogs, RegionSnapshot, SwitchReply,
+    SwitchStamp,
 };
 use crate::store::{
     fsm::apply::{CatchUpLogs, ChangeObserver, TaskRes as ApplyTaskRes},
@@ -922,6 +923,10 @@ pub enum PeerMsg<EK: KvEngine> {
     /// Asks region to change replication mode.
     UpdateReplicationMode,
     Destroy(u64),
+    /// A switch's reply or NACK for this region, routed by a UDP sidechannel
+    /// reader (assist mode only). Can be dropped: a credit or a re-seed lost
+    /// here is made up by the next write, ask reflection or idle refresh.
+    SwitchReply(SwitchReply),
 }
 
 impl<EK: KvEngine> ResourceMetered for PeerMsg<EK> {}
@@ -954,6 +959,7 @@ impl<EK: KvEngine> fmt::Debug for PeerMsg<EK> {
             PeerMsg::HeartbeatPd => write!(fmt, "HeartbeatPd"),
             PeerMsg::UpdateReplicationMode => write!(fmt, "UpdateReplicationMode"),
             PeerMsg::Destroy(peer_id) => write!(fmt, "Destroy {}", peer_id),
+            PeerMsg::SwitchReply(reply) => write!(fmt, "SwitchReply {:?}", reply),
         }
     }
 }
@@ -973,6 +979,7 @@ impl<EK: KvEngine> PeerMsg<EK> {
             PeerMsg::HeartbeatPd => 9,
             PeerMsg::UpdateReplicationMode => 10,
             PeerMsg::Destroy(_) => 11,
+            PeerMsg::SwitchReply(_) => 12,
         }
     }
 

@@ -108,7 +108,7 @@ use crate::{
         },
         CasualMessage, Config, LocksStatus, MergeResultKind, PdTask, PeerMsg, PeerTick,
         ProposalContext, RaftCmdExtraOpts, RaftCommand, RaftlogFetchResult, ReadCallback,
-        ReadIndexContext, ReadTask, SignificantMsg, SnapKey, StoreMsg, WriteCallback,
+        ReadIndexContext, ReadTask, SignificantMsg, SnapKey, StoreMsg, SwitchReply, WriteCallback,
         RAFT_INIT_LOG_INDEX,
     },
     Error, Result,
@@ -765,6 +765,7 @@ where
                         self.maybe_destroy();
                     }
                 }
+                PeerMsg::SwitchReply(reply) => self.on_switch_reply(reply),
             }
         }
         self.on_loop_finished();
@@ -2543,28 +2544,29 @@ where
         self.schedule_read_lease_expiry_tick();
     }
 
-    /// Leader-driven idle refresh of a region's switch's ack-index register.
-    /// Only used in "assist" read_mode.
+    /// Leader-driven idle refresh of the switch registers behind this region's
+    /// followers. Only used in "assist" read_mode.
     ///
-    /// With this, an ack-index register is written only by a tapped `MsgAppend`, so a switch
-    /// that reboots while the region is being read but not written to has its register sit at 0.
-    /// This makes switch-assisted reads fail, forwarding them all to the leader.
+    /// A switch's register for the region is written only by a tapped
+    /// `MsgAppend`, so a switch that reboots while the region is read but not
+    /// written to would stamp nothing usable, forwarding every read to the
+    /// leader. On each pass the region's tap writes every switch that has said
+    /// nothing about the region since the previous pass
+    /// (`RegionSwitchTap::on_refresh`): one write per (switch, region), and a
+    /// rebooted switch answers it with a NACK, which re-seeds it.
     ///
-    /// A switch's register is per-region (slot = `region_id % 1024`),
-    /// unlike etcd's one-per-peer, so refreshing everything would be
-    /// O(peers x regions). This is armed only while
-    /// `micros_until_next_lease_expiry_timeout()` is `Some`, i.e. only on a
-    /// `GrantLeases` leader holding at least one live read lease.
+    /// Armed only while `micros_until_next_lease_expiry_timeout()` is `Some`,
+    /// i.e. only on a `GrantLeases` leader holding at least one live read
+    /// lease; the pass runs each time the tick is armed.
     fn schedule_switch_register_refresh_tick(&mut self) {
         let idx = PeerTick::SwitchRegisterRefresh as usize;
         if self.fsm.tick_registry[idx] {
             return;
         }
-        let refresher = match crate::store::global_switch_register_refresher() {
-            Some(r) => r,
-            // Not assist mode; nothing to refresh.
-            None => return,
-        };
+        // Not assist mode; nothing to refresh.
+        if self.fsm.peer.switch_tap.is_none() {
+            return;
+        }
         // `None` = not a GrantLeases leader holding leases.
         // This relies on micros_until_next_lease_expiry_timeout() checking leadership.
         if self
@@ -2582,14 +2584,12 @@ where
             None => return,
         };
         self.fsm.tick_registry[idx] = true;
-        // Always re-arm, refresh_region() will no-op is the region has been updated.
         // Placed after the mailbox lookup so a peer being destroyed (no
         // mailbox, so no arming) cannot re-fire this on every `handle_msgs`.
-        // TODO: Is cancelling this timer when the UDP sidechannel outbound path sends an update reasonable?
-        // Credit-all: tell the sidechannel which stores hold a lease for this
-        // region, so a switch reply credits all of them behind that switch.
-        refresher.set_lease_holders(region_id, self.switch_lease_holder_stores());
-        refresher.refresh_region(region_id);
+        if let Some(mut tap) = self.fsm.peer.switch_tap.take() {
+            tap.on_refresh(self.fsm.peer.region(), &mut self.ctx.switch_out);
+            self.fsm.peer.switch_tap = Some(tap);
+        }
         let peer_id = self.fsm.peer.peer_id();
         let delay = self
             .ctx
@@ -2610,42 +2610,61 @@ where
     }
 
     fn switch_register_refresh_tick(&mut self) {
-        // The tick was armed while this peer was a lease-holding leader. If it
-        // no longer is, stop crediting its former holders (credit-all); this
-        // runs once per armed tick, not on every message batch.
-        if let Some(refresher) = crate::store::global_switch_register_refresher()
-            && self
-                .fsm
-                .peer
-                .raft_group
-                .micros_until_next_lease_expiry_timeout()
-                .is_none()
-        {
-            refresher.set_lease_holders(self.region_id(), Vec::new());
-        }
+        // Re-arms (and so refreshes) only while this peer is a lease-holding
+        // leader.
         self.schedule_switch_register_refresh_tick();
     }
 
-    /// The stores of this region's peers that hold a live read lease from this
-    /// leader, by the leader's clock (raft-rs `has_active_granted_lease`, which
-    /// also reaps expired grants, as raft-rs does itself). Assist only.
-    fn switch_lease_holder_stores(&mut self) -> Vec<u64> {
-        let self_id = self.fsm.peer.peer_id();
-        let peers: Vec<(u64, u64)> = self
-            .fsm
-            .peer
-            .region()
-            .get_peers()
-            .iter()
-            .filter(|p| p.get_id() != self_id)
-            .map(|p| (p.get_id(), p.get_store_id()))
-            .collect();
-        let read_only = &mut self.fsm.peer.raft_group.raft.read_only;
-        peers
-            .into_iter()
-            .filter(|(peer_id, _)| read_only.has_active_granted_lease(*peer_id))
-            .map(|(_, store_id)| store_id)
-            .collect()
+    /// A switch's reply or NACK for this region (assist), routed here by a UDP
+    /// sidechannel reader. The region's tap checks the switch's boot ID and
+    /// caps the credit at its high-water mark (SAFE-1); a NACK may adopt a new
+    /// boot ID and stage a re-seed. A credit goes to every lease holder of the
+    /// region behind that switch (credit-all), each as a Term-0
+    /// `MsgAskAckIndexResp` stepped straight into the raft group: it is
+    /// generated here for this region's current peers, so it skips raftstore's
+    /// message checks, and it is not evidence that the follower is alive
+    /// (`Peer::step` would record `peer_heartbeats`).
+    fn on_switch_reply(&mut self, reply: SwitchReply) {
+        let Some(mut tap) = self.fsm.peer.switch_tap.take() else {
+            return;
+        };
+        let credit = tap.on_reply(self.fsm.peer.region(), &reply, &mut self.ctx.switch_out);
+        if let Some(credit) = credit
+            && self.fsm.peer.is_leader()
+        {
+            let leader = self.fsm.peer.peer_id();
+            let mut stepped = false;
+            for &follower in credit.followers {
+                // raft-rs credits only a lease holder; skip the others here.
+                if self
+                    .fsm
+                    .peer
+                    .raft_group
+                    .raft
+                    .read_only
+                    .granted_lease(follower)
+                    .is_none()
+                {
+                    continue;
+                }
+                if follower == credit.path_peer {
+                    SIDECHANNEL_COUNTERS.credit_path.inc();
+                } else {
+                    SIDECHANNEL_COUNTERS.credit_other_holder.inc();
+                }
+                let m = crate::store::switch_credit_message(
+                    leader,
+                    follower,
+                    credit.index,
+                    credit.term,
+                );
+                stepped |= self.fsm.peer.raft_group.step(m).is_ok();
+            }
+            if stepped {
+                self.fsm.has_ready = true;
+            }
+        }
+        self.fsm.peer.switch_tap = Some(tap);
     }
 
     fn register_raft_base_tick(&mut self) {

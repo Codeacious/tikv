@@ -116,7 +116,8 @@ use crate::{
         worker_metrics::PROCESS_STAT_CPU_USAGE,
         Callback, CasualMessage, FullCompactController, GlobalReplicationState,
         InspectedRaftMessage, MergeResultKind, PdTask, PeerMsg, PeerTick, RaftCommand,
-        SignificantMsg, SnapManager, StoreMsg, StoreTick,
+        SignificantMsg, SnapManager, StagedSwitchPacket, StoreMsg, StoreTick, SwitchReply,
+        SwitchReplyRouter,
     },
     Error, Result,
 };
@@ -370,6 +371,23 @@ where
     }
 }
 
+impl<EK, ER> SwitchReplyRouter for RaftRouter<EK, ER>
+where
+    EK: KvEngine,
+    ER: RaftEngine,
+{
+    fn route_switch_reply(&self, region_id: u64, reply: SwitchReply) -> bool {
+        matches!(
+            self.router.try_send(region_id, PeerMsg::SwitchReply(reply)),
+            Either::Left(Ok(()))
+        )
+    }
+
+    fn clone_router(&self) -> Box<dyn SwitchReplyRouter> {
+        Box::new(self.clone())
+    }
+}
+
 impl<EK, ER> ApplyNotifier<EK> for RaftRouter<EK, ER>
 where
     EK: KvEngine,
@@ -615,6 +633,11 @@ where
     pub gc_safe_point: Arc<AtomicU64>,
 
     pub process_stat: Option<ProcessStat>,
+
+    /// UDP sidechannel datagrams the regions' switch taps staged this round
+    /// (assist only), sent after the round's transport flush
+    /// (`RaftPoller::flush_switch_out`).
+    pub switch_out: Vec<StagedSwitchPacket>,
 }
 
 impl<EK, ER, T> PollContext<EK, ER, T>
@@ -987,6 +1010,20 @@ pub struct RaftPoller<EK: KvEngine + 'static, ER: RaftEngine + 'static, T: 'stat
 }
 
 impl<EK: KvEngine, ER: RaftEngine, T: Transport> RaftPoller<EK, ER, T> {
+    /// Sends (non-blocking) the sidechannel datagrams this round's switch taps
+    /// staged. Called right after the transport flush, so the raft messages
+    /// are on their way to the gRPC threads first and no channel or thread
+    /// handoff sits on the UDP path.
+    fn flush_switch_out(&mut self) {
+        if self.poll_ctx.switch_out.is_empty() {
+            return;
+        }
+        match crate::store::global_switch_sidechannel() {
+            Some(sc) => sc.send_staged(&mut self.poll_ctx.switch_out),
+            None => self.poll_ctx.switch_out.clear(),
+        }
+    }
+
     fn flush_events(&mut self) {
         self.flush_ticks();
         self.poll_ctx.raft_metrics.maybe_flush();
@@ -1137,6 +1174,7 @@ impl<EK: KvEngine, ER: RaftEngine, T: Transport> PollHandler<PeerFsm<EK, ER>, St
             if self.poll_ctx.trans.need_flush() && !write_worker.is_empty() {
                 self.poll_ctx.trans.flush();
             }
+            self.flush_switch_out();
 
             self.flush_events();
         } else {
@@ -1145,6 +1183,7 @@ impl<EK: KvEngine, ER: RaftEngine, T: Transport> PollHandler<PeerFsm<EK, ER>, St
             if self.poll_ctx.trans.need_flush() {
                 self.poll_ctx.trans.flush();
             }
+            self.flush_switch_out();
 
             if now.saturating_duration_since(self.last_flush_time) >= Duration::from_millis(1) {
                 self.last_flush_time = now;
@@ -1181,6 +1220,9 @@ impl<EK: KvEngine, ER: RaftEngine, T: Transport> PollHandler<PeerFsm<EK, ER>, St
                 for peer in peers.iter_mut().flatten() {
                     PeerFsmDelegate::new(peer, &mut self.poll_ctx).post_raft_ready_append();
                 }
+                // Sync writes send light readies' messages here, after
+                // `light_end`; their staged datagrams go out now too.
+                self.flush_switch_out();
             } else {
                 for inspector in latency_inspect {
                     inspector.finish();
@@ -1256,10 +1298,12 @@ impl<EK: KvEngine, ER: RaftEngine, T: Transport> PollHandler<PeerFsm<EK, ER>, St
             if self.poll_ctx.trans.need_flush() {
                 self.poll_ctx.trans.flush();
             }
+            self.flush_switch_out();
         } else {
             if self.poll_ctx.trans.need_flush() {
                 self.poll_ctx.trans.flush();
             }
+            self.flush_switch_out();
             if self.need_flush_events {
                 self.last_flush_time = TiInstant::now();
                 self.need_flush_events = false;
@@ -1561,6 +1605,7 @@ where
             pending_latency_inspect: vec![],
             gc_safe_point: self.gc_safe_point.clone(),
             process_stat: None,
+            switch_out: Vec::new(),
         };
         ctx.update_ticks_timeout();
         let tag = format!("[store {}]", ctx.store.get_id());

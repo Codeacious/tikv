@@ -45,7 +45,7 @@ pub use self::{
     server::{Server, GRPC_THREAD_PREFIX},
     transport::ServerTransport,
     udp_sidechannel::{
-        global_udp_sidechannel, init_global as init_global_udp_sidechannel, RaftMessageFeeder,
-        UdpSidechannel, DEFAULT_UDP_SIDECHANNEL_MAGIC, DEFAULT_UDP_SIDECHANNEL_PORT,
+        global_udp_sidechannel, init_global as init_global_udp_sidechannel, UdpSidechannel,
+        DEFAULT_UDP_SIDECHANNEL_MAGIC, DEFAULT_UDP_SIDECHANNEL_PORT,
     },
 };

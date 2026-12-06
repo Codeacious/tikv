@@ -117,7 +117,7 @@ use crate::{
             SplitCheckTask,
         },
         Callback, Config, GlobalReplicationState, PdTask, PeerMsg, ReadCallback, ReadIndexContext,
-        ReadResponse, SwitchStamp, TxnExt, WriteCallback, RAFT_INIT_LOG_INDEX,
+        ReadResponse, RegionSwitchTap, SwitchStamp, TxnExt, WriteCallback, RAFT_INIT_LOG_INDEX,
     },
     Error, Result,
 };
@@ -591,9 +591,7 @@ fn step_read_index<T: raft::Storage>(
         let r = &raft_group.raft;
         if r.state != StateRole::Leader {
             let verdict = crate::store::hint_verdict(hint, hint_term, r.term, r.raft_log.committed);
-            SIDECHANNEL_READ_HINT_TOTAL
-                .with_label_values(&[verdict])
-                .inc();
+            SIDECHANNEL_COUNTERS.read_hint(verdict).inc();
         }
         raft_group.read_index_switch_hint(rctx, hint, hint_term);
     } else {
@@ -1011,6 +1009,12 @@ where
     pub uncampaigned_new_regions: Option<Vec<u64>>,
 
     pub transfer_leader_state: TransferLeaderState,
+
+    /// The region's UDP sidechannel state while this store leads it (assist
+    /// mode only; `None` in every other mode). Sees each batch of outgoing raft
+    /// messages once (`send_raft_messages`), the switch's replies
+    /// (`PeerMsg::SwitchReply`) and the idle refresh tick; see `switch_tap`.
+    pub switch_tap: Option<Box<dyn RegionSwitchTap>>,
 }
 
 impl<EK, ER> Peer<EK, ER>
@@ -1178,6 +1182,8 @@ where
             busy_on_apply: Some(false),
             last_leader_committed_idx: None,
             uncampaigned_new_regions: None,
+            switch_tap: crate::store::global_switch_sidechannel()
+                .map(|sc| sc.new_region_tap(region.get_id())),
         };
 
         // If this region has only one peer and I am the one, campaign directly.
@@ -1965,6 +1971,13 @@ where
         ctx: &mut PollContext<EK, ER, T>,
         msgs: Vec<RaftMessage>,
     ) {
+        // Assist: the region's switch tap sees the whole batch once, before
+        // any of it is queued. It stages at most one datagram per switch, which
+        // the poller sends right after this round's transport flush.
+        if let Some(mut tap) = self.switch_tap.take() {
+            tap.on_outgoing(self.region(), &msgs, &mut ctx.switch_out);
+            self.switch_tap = Some(tap);
+        }
         let mut now = None;
         let std_now = Instant::now();
         for msg in msgs {

@@ -13,6 +13,7 @@ mod read_queue;
 pub mod region_meta;
 pub mod snapshot_backup;
 pub mod switch_read_gate;
+pub mod switch_tap;
 pub mod transport;
 #[macro_use]
 pub mod util;
@@ -78,10 +79,14 @@ pub use self::{
     },
     snapshot_backup::SnapshotBrWaitApplySyncer,
     switch_read_gate::{
-        global_switch_read_gate, global_switch_register_refresher, hint_verdict, is_client_marker,
-        set_global_switch_read_gate, set_global_switch_register_refresher, switch_hint,
-        StampWait, SwitchReadGate, SwitchRegisterRefresher, SwitchStamp, READ_GATE_DEADLINE,
+        global_switch_read_gate, hint_verdict, is_client_marker, set_global_switch_read_gate,
+        switch_hint, StampWait, SwitchReadGate, SwitchStamp, READ_GATE_DEADLINE,
         SWITCH_REGISTER_REFRESH_INTERVAL, UNKNOWN_SWITCH_INDEX_HINT,
+    },
+    switch_tap::{
+        global_switch_sidechannel, set_global_switch_sidechannel, switch_credit_message,
+        RegionSwitchTap, StagedSwitchPacket, SwitchCredit, SwitchPacketKind, SwitchReply,
+        SwitchReplyKind, SwitchReplyRouter, SwitchSidechannel, SWITCH_WIRE_LEN,
     },
     transport::{CasualRouter, ProposalRouter, SignificantRouter, StoreRouter, Transport},
     txn_ext::{LocksStatus, PeerPessimisticLocks, PessimisticLockPair, TxnExt},

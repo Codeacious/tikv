@@ -791,18 +791,19 @@ fn test_replica_read_with_pending_peer() {
     assert!(response.get_header().get_error().has_read_index_not_ready());
 }
 
-/// EXP-1 (review tack-08 F9): a switch credit reaches raft-rs through
-/// raftstore's own checks (`validate_raft_msg`, `check_msg`) only if it
-/// carries the region epoch. Follower 3 holds a lease and none of its acks
-/// reach the leader, so the commit clamp holds a write back (3 keeps renewing,
-/// as it stays within the catch-up margin; raft-log GC is off, because its
-/// CompactLog entries, every 100 ms in the test config, would soon carry the
-/// quorum index past that margin, and LIVE-2's renewal check would then rightly
-/// refuse 3 and end the hold). A Term-0 `MsgAskAckIndexResp` for
-/// 3, built as the sidechannel's `feed_reflected_ack` builds it and injected
-/// at the leader's store, releases the write. The same credit without an
-/// epoch, as every credit was built before EXP-1, is dropped and releases
-/// nothing.
+/// EXP-1 (review tack-08 F9): a Term-0 credit sent to raftstore as a raft
+/// message reaches raft-rs through raftstore's own checks (`validate_raft_msg`,
+/// `check_msg`) only if it carries the region epoch. Follower 3 holds a lease
+/// and none of its acks reach the leader, so the commit clamp holds a write
+/// back (3 keeps renewing, as it stays within the catch-up margin; raft-log GC
+/// is off, because its CompactLog entries, every 100 ms in the test config,
+/// would soon carry the quorum index past that margin, and LIVE-2's renewal
+/// check would then rightly refuse 3 and end the hold). A Term-0
+/// `MsgAskAckIndexResp` for 3 injected at the leader's store releases the
+/// write. The same credit without an epoch is dropped and releases nothing.
+/// The sidechannel no longer sends credits this way: its replies reach the
+/// region's FSM, which steps credits into raft itself
+/// (`test_switch_reply_credits_lease_holders_through_the_fsm`).
 #[test]
 fn test_switch_credit_reaches_raft_through_raftstore() {
     let mut cluster = new_node_cluster(0, 3);
@@ -862,5 +863,116 @@ fn test_switch_credit_reaches_raft_through_raftstore() {
     cluster.send_raft_msg(credit(Some(epoch))).unwrap();
     let resp = block_on_timeout(put.as_mut(), Duration::from_secs(3))
         .expect("a credit with the epoch should lift the clamp");
+    assert!(!resp.get_header().has_error(), "{:?}", resp);
+}
+
+/// The sidechannel's reply path through raftstore (assist): a switch reply
+/// routed to the leader's mailbox (`PeerMsg::SwitchReply`, as a sidechannel
+/// reader routes it) is handed to the region's switch tap, and the credit it
+/// returns is stepped straight into raft, as a Term-0 `MsgAskAckIndexResp`,
+/// for every lease holder it names. Same setup as the test above: follower 3
+/// holds a lease and its acks never reach the leader, so the clamp holds a
+/// write until the credit lifts it. A credit in another term does not.
+///
+/// The tap is a stand-in that credits every peer of the region at the reply's
+/// value (the real tap's boot check and cap are unit-tested with
+/// `tikv::server::udp_sidechannel`): this covers the FSM half, which test
+/// clusters never reach otherwise. It sets the process-global tap factory, so
+/// peers that other tests in this binary create afterwards get a stand-in tap
+/// too; it stages nothing and credits only on a `PeerMsg::SwitchReply`, which
+/// nothing else sends. Their leaders also arm the idle-refresh tick while they
+/// hold leases, a no-op with the stand-in.
+#[test]
+fn test_switch_reply_credits_lease_holders_through_the_fsm() {
+    use kvproto::metapb::Region;
+    use raftstore::store::{
+        set_global_switch_sidechannel, RegionSwitchTap, StagedSwitchPacket, SwitchCredit,
+        SwitchReply, SwitchReplyKind, SwitchReplyRouter, SwitchSidechannel,
+    };
+
+    struct CreditEveryPeer {
+        peers: Vec<u64>,
+    }
+    impl RegionSwitchTap for CreditEveryPeer {
+        fn on_outgoing(&mut self, _: &Region, _: &[RaftMessage], _: &mut Vec<StagedSwitchPacket>) {}
+        fn on_reply(
+            &mut self,
+            region: &Region,
+            reply: &SwitchReply,
+            _: &mut Vec<StagedSwitchPacket>,
+        ) -> Option<SwitchCredit<'_>> {
+            self.peers = region.get_peers().iter().map(|p| p.get_id()).collect();
+            Some(SwitchCredit {
+                index: reply.value,
+                term: reply.term,
+                path_peer: 0,
+                followers: &self.peers,
+            })
+        }
+        fn on_refresh(&mut self, _: &Region, _: &mut Vec<StagedSwitchPacket>) {}
+    }
+    struct StandIn;
+    impl SwitchSidechannel for StandIn {
+        fn new_region_tap(&self, _: u64) -> Box<dyn RegionSwitchTap> {
+            Box::new(CreditEveryPeer { peers: vec![] })
+        }
+        fn send_staged(&self, packets: &mut Vec<StagedSwitchPacket>) {
+            packets.clear();
+        }
+    }
+    set_global_switch_sidechannel(Arc::new(StandIn));
+
+    let mut cluster = new_node_cluster(0, 3);
+    configure_for_lease_read(&mut cluster.cfg, Some(50), Some(20));
+    cluster.cfg.raft_store.read_mode = "grant-leases".to_owned();
+    cluster.cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::hours(1);
+    let pd_client = Arc::clone(&cluster.pd_client);
+    pd_client.disable_default_operator();
+    cluster.run();
+    cluster.must_transfer_leader(1, new_peer(1, 1));
+    cluster.must_put(b"k0", b"v0");
+    must_get_equal(&cluster.get_engine(3), b"k0", b"v0");
+    // Let the followers' lease asks be granted.
+    thread::sleep(Duration::from_millis(500));
+
+    for t in [
+        MessageType::MsgAppendResponse,
+        MessageType::MsgAskAckIndexResp,
+    ] {
+        cluster.add_send_filter(CloneFilterFactory(
+            RegionPacketFilter::new(1, 3)
+                .direction(Direction::Send)
+                .msg_type(t),
+        ));
+    }
+    let mut put = cluster.async_put(b"k1", b"v1").unwrap();
+    block_on_timeout(put.as_mut(), Duration::from_secs(1))
+        .expect_err("the clamp should hold the write while 3 holds a lease");
+
+    let state = cluster.raft_local_state(1, 1);
+    let (term, last) = (state.get_hard_state().get_term(), state.get_last_index());
+    let reply = SwitchReply {
+        value: last,
+        marker: 0,
+        boot_id: 1,
+        term: term as u32,
+        magic: 0xFEED,
+        kind: SwitchReplyKind::Reply,
+        marker_fits: true,
+    };
+    let router = cluster.get_router(1).unwrap();
+    assert!(router.route_switch_reply(
+        1,
+        SwitchReply {
+            term: term as u32 + 1,
+            ..reply
+        }
+    ));
+    block_on_timeout(put.as_mut(), Duration::from_secs(1))
+        .expect_err("a credit from another term must not lift the clamp");
+
+    assert!(router.route_switch_reply(1, reply));
+    let resp = block_on_timeout(put.as_mut(), Duration::from_secs(3))
+        .expect("the switch reply should lift the clamp");
     assert!(!resp.get_header().has_error(), "{:?}", resp);
 }

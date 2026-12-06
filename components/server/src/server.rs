@@ -113,8 +113,8 @@ use tikv::{
         status_server::StatusServer,
         tablet_snap::NoSnapshotCache,
         ttl::TtlChecker,
-        init_global_udp_sidechannel, KvEngineFactoryBuilder, MultiRaftServer, RaftKv,
-        RaftMessageFeeder, Server, CPU_CORES_QUOTA_GAUGE, GRPC_THREAD_PREFIX, MEMORY_LIMIT_GAUGE,
+        init_global_udp_sidechannel, KvEngineFactoryBuilder, MultiRaftServer, RaftKv, Server,
+        CPU_CORES_QUOTA_GAUGE, GRPC_THREAD_PREFIX, MEMORY_LIMIT_GAUGE,
     },
     storage::{
         self,
@@ -898,19 +898,22 @@ where
         let copr_config_manager = copr.config_manager();
 
         // Bring up the UDP sidechannel to the P4 switch in "assist" read_mode.
-        // It publishes itself + its read gate as process-globals, which the
-        // outgoing tap (RaftClient), peer discovery (KvService), and the read
-        // path (raftstore Peer) read back. No-op in every other read mode.
+        // It publishes itself, its read gate and its switch-tap factory as
+        // process-globals, which peer discovery (KvService), the read path and
+        // every raftstore `Peer` (its region's tap) read back; it must start
+        // before raftstore creates any peer. Each of its reader threads routes
+        // switch replies to region mailboxes through its own clone of the
+        // router. No-op in every other read mode.
         if self.core.config.raft_store.udp_sidechannel_enabled() {
             let rs = &self.core.config.raft_store;
-            let feeder: Box<dyn RaftMessageFeeder> =
-                Box::new(storage.get_engine().raft_extension());
+            let router: Box<dyn raftstore::store::SwitchReplyRouter> =
+                Box::new(self.router.clone());
             if init_global_udp_sidechannel(
                 raft_server.id(),
                 &rs.udp_sidechannel_ip,
                 rs.udp_sidechannel_port,
                 rs.udp_sidechannel_magic,
-                feeder,
+                router,
             )
             .is_none()
             {

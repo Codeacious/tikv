@@ -41,18 +41,17 @@ use futures::{
 };
 use tikv_util::{time::duration_to_sec, timer::SteadyTimer};
 
-use crate::store::metrics::{
-    SIDECHANNEL_READ_GATE_WAIT_DURATION, SIDECHANNEL_READ_GATE_WAIT_TOTAL,
-};
+use crate::store::metrics::{SIDECHANNEL_COUNTERS, SIDECHANNEL_READ_GATE_WAIT_DURATION};
 
 /// How long a follower read waits for its switch stamp before it is proposed
 /// without one, which forwards it to the leader. Matches etcd's
 /// `ReadGateDeadlineMillis`.
 pub const READ_GATE_DEADLINE: Duration = Duration::from_millis(50);
 
-/// Cadence of the leader-side idle refresh (`SwitchRegisterRefresher`). An idle
-/// region is refreshed every *other* tick, because the refresh's own reflection
-/// sets the liveness flag for the tick after it.
+/// Cadence of the leader-side idle refresh (`PeerTick::SwitchRegisterRefresh`,
+/// `RegionSwitchTap::on_refresh`). An idle switch is refreshed every *other*
+/// tick, because the refresh's own reflection sets the liveness flag for the
+/// tick after it.
 pub const SWITCH_REGISTER_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 
 /// How long a switch answer that no read has claimed yet is kept: one to two
@@ -359,18 +358,14 @@ impl SwitchReadGate {
         region_id: u64,
     ) -> StampWait<impl Future<Output = Option<SwitchStamp>> + Send + 'static> {
         let key = (marker, region_id);
-        let kind = if is_client_marker(marker) {
-            "client"
-        } else {
-            "server"
-        };
+        let client = is_client_marker(marker);
         let start = Instant::now();
         // Acquire `answers` before `pending`, as the writers do, so a stamp
         // either is already in `answers` or finds this read waiting.
         let rx = {
             let mut answers = self.answers.lock().unwrap();
             if let Some(stamp) = answers.stamps.remove(&key) {
-                observe_wait(kind, "ready", start);
+                observe_wait(client, WAIT_READY, start);
                 return StampWait::Ready(stamp);
             }
             let (tx, rx) = oneshot::channel();
@@ -386,19 +381,19 @@ impl SwitchReadGate {
         StampWait::Pending(async move {
             let deadline = SteadyTimer::default().delay(READ_GATE_DEADLINE).compat();
             let (stamp, outcome) = match future::select(rx, deadline).await {
-                Either::Left((Ok(stamp), _)) => (Some(stamp), "waited"),
+                Either::Left((Ok(stamp), _)) => (Some(stamp), WAIT_WAITED),
                 // Another wait for the same key replaced this one, and owns
                 // the key now.
-                Either::Left((Err(_), _)) => (None, "replaced"),
+                Either::Left((Err(_), _)) => (None, WAIT_REPLACED),
                 // Stop waiting and stop querying for the key. A late answer
                 // then finds it gone from `pending` and resolves nothing.
                 Either::Right(_) => {
                     gate.answers.lock().unwrap().waiting.remove(&key);
                     gate.pending.lock().unwrap().remove(&key);
-                    (None, "deadline")
+                    (None, WAIT_DEADLINE)
                 }
             };
-            observe_wait(kind, outcome, start);
+            observe_wait(client, outcome, start);
             stamp
         })
     }
@@ -527,12 +522,17 @@ impl SwitchReadGate {
     }
 }
 
-/// Counts a stamp wait's outcome, by marker namespace, and the time it added
-/// to the read: 0 for a stamp that was already there.
-fn observe_wait(kind: &str, outcome: &str, start: Instant) {
-    SIDECHANNEL_READ_GATE_WAIT_TOTAL
-        .with_label_values(&[kind, outcome])
-        .inc();
+/// A stamp wait's outcomes, as indexes into `SidechannelCounters::gate_wait`
+/// (`metrics::READ_GATE_WAIT_OUTCOMES` order).
+const WAIT_READY: usize = 0;
+const WAIT_WAITED: usize = 1;
+const WAIT_DEADLINE: usize = 2;
+const WAIT_REPLACED: usize = 3;
+
+/// Counts a stamp wait's outcome, by marker namespace (client or server), and
+/// the time it added to the read: 0 for a stamp that was already there.
+fn observe_wait(client: bool, outcome: usize, start: Instant) {
+    SIDECHANNEL_COUNTERS.gate_wait[usize::from(client)][outcome].inc();
     SIDECHANNEL_READ_GATE_WAIT_DURATION.observe(duration_to_sec(start.elapsed()));
 }
 
@@ -551,44 +551,6 @@ pub fn set_global_switch_read_gate(gate: Arc<SwitchReadGate>) {
 /// has not been enabled.
 pub fn global_switch_read_gate() -> Option<Arc<SwitchReadGate>> {
     GLOBAL_SWITCH_READ_GATE.get().cloned()
-}
-
-/// Re-arms the in-path switches' saved index for one region while nothing is
-/// being written to it. The register is only ever written by a tapped
-/// `MsgAppend`, so without this a switch that reboots during a read-only
-/// stretch never recovers. Recovery, not safety.
-///
-/// Implemented by `UdpSidechannel` in the `tikv` crate and published here at
-/// startup, like `SwitchReadGate`; the caller is a raftstore `PeerTick`.
-pub trait SwitchRegisterRefresher: Send + Sync + 'static {
-    /// For each attached peer, if that peer's switch has said nothing about
-    /// `region_id` since the previous call, re-send this store's high-water
-    /// mark for the region, at the last term this store led it in, under the
-    /// boot ID known for that peer's switch (SAFE-1). A peer whose switch is
-    /// talking, or for which nothing was ever tapped for this region, is
-    /// skipped.
-    fn refresh_region(&self, region_id: u64);
-
-    /// Records the stores holding a live read lease for `region_id` from this
-    /// leader ("credit-all"): a switch reply for the region is credited to
-    /// every one of them behind the same switch, since that switch's one slot
-    /// stamps all their reads. An empty list clears it; raftstore passes one
-    /// when this peer is no longer a lease-holding leader.
-    fn set_lease_holders(&self, region_id: u64, holder_stores: Vec<u64>);
-}
-
-static GLOBAL_SWITCH_REGISTER_REFRESHER: OnceLock<Arc<dyn SwitchRegisterRefresher>> =
-    OnceLock::new();
-
-/// Publishes the process-global switch register refresher. Idempotent.
-pub fn set_global_switch_register_refresher(r: Arc<dyn SwitchRegisterRefresher>) {
-    let _ = GLOBAL_SWITCH_REGISTER_REFRESHER.set(r);
-}
-
-/// Returns the process-global switch register refresher, or `None` if the
-/// sidechannel has not been enabled.
-pub fn global_switch_register_refresher() -> Option<&'static Arc<dyn SwitchRegisterRefresher>> {
-    GLOBAL_SWITCH_REGISTER_REFRESHER.get()
 }
 
 #[cfg(test)]

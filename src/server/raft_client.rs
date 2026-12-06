@@ -1178,16 +1178,12 @@ where
     pub fn send(&mut self, msg: RaftMessage) -> result::Result<(), DiscardReason> {
         let store_id = msg.get_to_peer().store_id;
 
-        // Flow-1 tap: mirror index-advancing MsgAppend / MsgAskAckIndex to the
-        // P4 switch (assist mode only; a no-op otherwise). Non-blocking.
-        if let Some(sc) = crate::server::udp_sidechannel::global_udp_sidechannel() {
-            sc.process_outgoing_message(&msg);
-        }
         // A redundant ack ask (`raft::util::is_redundant_ack_ask`) has done its
-        // job once mirrored to the switch above (assist): the holder's own
-        // answer could not reach the leader before the response to the append
-        // already in flight to it. Don't send it. Return `Ok`: an error makes
-        // raftstore report the peer unreachable, moving it to Probe.
+        // job once mirrored to the switch (assist: the region's switch tap saw
+        // it in `Peer::send_raft_messages`, before it got here): the holder's
+        // own answer could not reach the leader before the response to the
+        // append already in flight to it. Don't send it. Return `Ok`: an error
+        // makes raftstore report the peer unreachable, moving it to Probe.
         if raft::util::is_redundant_ack_ask(msg.get_message()) {
             return Ok(());
         }
@@ -1282,11 +1278,6 @@ where
 
     /// Flushes all buffered messages.
     pub fn flush(&mut self) {
-        // Cadence hook for the UDP sidechannel (drains continuously via its own
-        // send loop, so this is a no-op today; kept for TCP-flush symmetry).
-        if let Some(sc) = crate::server::udp_sidechannel::global_udp_sidechannel() {
-            sc.flush();
-        }
         self.flush_full_metrics();
         if self.need_flush.is_empty() {
             return;

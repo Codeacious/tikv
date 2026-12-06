@@ -811,17 +811,20 @@ lazy_static! {
     pub static ref SIDECHANNEL_REPLY_TOTAL: IntCounterVec =
         register_int_counter_vec!(
             "tikv_raftstore_sidechannel_reply_total",
-            "Switch replies to this leader's writes, by outcome: credited (fed to raft), stale_boot \
-             (another switch boot; dropped), no_value (nothing written this boot), no_mark (nothing \
-             proposed yet), no_route (no copy cached a route), unknown_path (unknown peer or magic).",
+            "Switch replies to this leader's writes and asks, by outcome: credited (a credit for \
+             the lease holders behind that switch), stale_boot (another switch boot; dropped), \
+             no_value (nothing written this boot), no_mark (nothing proposed yet), no_route (no \
+             follower of the region behind that switch, or the region is not on this store), \
+             unknown_path (unknown peer or magic).",
             &["result"]
         ).unwrap();
 
     pub static ref SIDECHANNEL_CREDIT_TOTAL: IntCounterVec =
         register_int_counter_vec!(
             "tikv_raftstore_sidechannel_credit_total",
-            "Switch credits fed to raft, by holder: path (the follower whose path carried the \
-             write) or other_holder (another lease holder behind the same switch, credit-all).",
+            "Switch credits stepped into raft, one per lease holder behind the replying switch, by \
+             holder: path (the follower whose path carried the write or ask) or other_holder \
+             (another lease holder behind the same switch, credit-all).",
             &["holder"]
         ).unwrap();
 
@@ -847,7 +850,8 @@ lazy_static! {
     pub static ref SIDECHANNEL_SEND_DROPPED_TOTAL: IntCounter =
         register_int_counter!(
             "tikv_raftstore_sidechannel_send_dropped_total",
-            "Sidechannel messages dropped because the send queue was full."
+            "Sidechannel datagrams the socket refused (non-blocking send: buffer full, or an \
+             error); not sent and not counted in msg_sent_total."
         ).unwrap();
 }
 
@@ -855,7 +859,10 @@ lazy_static! {
     pub static ref SIDECHANNEL_MSG_SENT_TOTAL: IntCounterVec =
         register_int_counter_vec!(
             "tikv_raftstore_sidechannel_msg_sent_total",
-            "Total UDP sidechannel messages emitted, by raft message type.",
+            "UDP sidechannel datagrams handed to the socket by a leader, by kind: MsgAppend \
+             (write), MsgAskAckIndex (mirrored ask), SwitchRegisterRefresh, SwitchReseed. The \
+             switch answers each with a reply or a NACK, so their difference from replies plus \
+             NACKs is the loss on the leader's paths.",
             &["msg_type"]
         ).unwrap();
 
@@ -1151,4 +1158,94 @@ lazy_static! {
         &["verdict"]
     )
     .unwrap();
+}
+
+// The sidechannel counters' label children, resolved once so that counting an
+// event is one atomic add: no label hashing or registry lock on the paths a
+// write, reply, credit or follower read takes. In a block of their own: the
+// macro recursion limit.
+lazy_static! {
+    pub static ref SIDECHANNEL_COUNTERS: SidechannelCounters = SidechannelCounters::new();
+}
+
+/// Resolved children of the `tikv_raftstore_sidechannel_*` counter vectors
+/// (names and label values unchanged).
+pub struct SidechannelCounters {
+    pub sent_write: IntCounter,
+    pub sent_ask: IntCounter,
+    pub sent_refresh: IntCounter,
+    pub sent_reseed: IntCounter,
+    pub reply_credited: IntCounter,
+    pub reply_stale_boot: IntCounter,
+    pub reply_no_value: IntCounter,
+    pub reply_no_mark: IntCounter,
+    pub reply_no_route: IntCounter,
+    pub reply_unknown_path: IntCounter,
+    pub credit_path: IntCounter,
+    pub credit_other_holder: IntCounter,
+    pub nack_adopted: IntCounter,
+    pub nack_current: IntCounter,
+    pub nack_stale: IntCounter,
+    pub nack_invalid: IntCounter,
+    pub nack_unknown_path: IntCounter,
+    /// `read_gate_wait_total`, indexed `[client marker?][outcome]` with
+    /// outcomes in `READ_GATE_WAIT_OUTCOMES` order.
+    pub gate_wait: [[IntCounter; 4]; 2],
+    pub hint_met: IntCounter,
+    pub hint_above_commit: IntCounter,
+    pub hint_other_term: IntCounter,
+    pub hint_no_stamp: IntCounter,
+}
+
+/// The `outcome` label values of `read_gate_wait_total`, in
+/// `SidechannelCounters::gate_wait` order.
+pub const READ_GATE_WAIT_OUTCOMES: [&str; 4] = ["ready", "waited", "deadline", "replaced"];
+
+impl SidechannelCounters {
+    fn new() -> SidechannelCounters {
+        let sent = |t: &str| SIDECHANNEL_MSG_SENT_TOTAL.with_label_values(&[t]);
+        let reply = |r: &str| SIDECHANNEL_REPLY_TOTAL.with_label_values(&[r]);
+        let credit = |h: &str| SIDECHANNEL_CREDIT_TOTAL.with_label_values(&[h]);
+        let nack = |r: &str| SIDECHANNEL_NACK_TOTAL.with_label_values(&[r]);
+        let hint = |v: &str| SIDECHANNEL_READ_HINT_TOTAL.with_label_values(&[v]);
+        let wait = |marker: &str| {
+            READ_GATE_WAIT_OUTCOMES.map(|outcome| {
+                SIDECHANNEL_READ_GATE_WAIT_TOTAL.with_label_values(&[marker, outcome])
+            })
+        };
+        SidechannelCounters {
+            sent_write: sent("MsgAppend"),
+            sent_ask: sent("MsgAskAckIndex"),
+            sent_refresh: sent("SwitchRegisterRefresh"),
+            sent_reseed: sent("SwitchReseed"),
+            reply_credited: reply("credited"),
+            reply_stale_boot: reply("stale_boot"),
+            reply_no_value: reply("no_value"),
+            reply_no_mark: reply("no_mark"),
+            reply_no_route: reply("no_route"),
+            reply_unknown_path: reply("unknown_path"),
+            credit_path: credit("path"),
+            credit_other_holder: credit("other_holder"),
+            nack_adopted: nack("adopted"),
+            nack_current: nack("current"),
+            nack_stale: nack("stale"),
+            nack_invalid: nack("invalid"),
+            nack_unknown_path: nack("unknown_path"),
+            gate_wait: [wait("server"), wait("client")],
+            hint_met: hint("met"),
+            hint_above_commit: hint("above_commit"),
+            hint_other_term: hint("other_term"),
+            hint_no_stamp: hint("no_stamp"),
+        }
+    }
+
+    /// The `read_hint_total` child for a `switch_read_gate::hint_verdict`.
+    pub fn read_hint(&self, verdict: &str) -> &IntCounter {
+        match verdict {
+            "met" => &self.hint_met,
+            "above_commit" => &self.hint_above_commit,
+            "other_term" => &self.hint_other_term,
+            _ => &self.hint_no_stamp,
+        }
+    }
 }
